@@ -119,6 +119,9 @@ defmodule CertMagex do
 
   @doc """
   Insert a certificate into the cache. Automatically detects all domains in the certificate.
+
+  Skips expired certificates (returning `{:error, :expired}` for each domain) and
+  preserves any existing valid cached certificate with an equal or later expiration.
   """
   def insert(cert_priv_key, public_cert) do
     {:Certificate, certbin, :not_encrypted} = :public_key.pem_decode(public_cert) |> List.first()
@@ -130,13 +133,52 @@ defmodule CertMagex do
 
   @doc """
   Insert a certificate into the cache for a specific domain.
+
+  Returns `{:error, :expired}` without writing to storage if the certificate is
+  already expired. If a valid cached certificate already exists with an equal or
+  later expiration time, it is kept and returned unchanged.
   """
   def insert(domain, cert_priv_key, public_cert) when is_binary(domain) do
     certs = decode_certs(public_cert)
     validity = validity_time(certs)
-    key = decode_priv_key(cert_priv_key)
-    Storage.insert({:cache, domain}, {{certs, key}, validity})
-    {{certs, key}, validity}
+    now = DateTime.utc_now()
+
+    cond do
+      DateTime.compare(validity, now) != :gt ->
+        Logger.warning(
+          "CertMagex: Skipping expired certificate for #{domain} (notAfter: #{validity})"
+        )
+
+        {:error, :expired}
+
+      existing = valid_same_or_newer_cached(domain, validity, now) ->
+        Logger.debug(
+          "CertMagex: Keeping existing certificate for #{domain} (valid until #{elem(existing, 1)} >= #{validity})"
+        )
+
+        existing
+
+      true ->
+        key = decode_priv_key(cert_priv_key)
+        Storage.insert({:cache, domain}, {{certs, key}, validity})
+        Storage.delete({:last_fail, domain})
+        {{certs, key}, validity}
+    end
+  end
+
+  defp valid_same_or_newer_cached(domain, new_validity, now) do
+    case Storage.lookup({:cache, domain}) do
+      {{_certs, _key}, existing_validity} = existing ->
+        if DateTime.compare(existing_validity, now) == :gt and
+             DateTime.compare(existing_validity, new_validity) != :lt do
+          existing
+        else
+          nil
+        end
+
+      _ ->
+        nil
+    end
   end
 
   defp cache_or_gen_cert(domain) do

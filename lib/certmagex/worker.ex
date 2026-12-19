@@ -70,8 +70,11 @@ defmodule CertMagex.Worker do
         Storage.insert({:last_request, domain}, System.os_time(:second))
         Storage.delete({:last_fail, domain})
         :ok = Storage.insert(domain, {:ok, {cert_priv_key, public_cert}})
-        {{certs, key}, validity} = CertMagex.insert(domain, cert_priv_key, public_cert)
-        {:ok, {{certs, key}, validity}}
+
+        case CertMagex.insert(domain, cert_priv_key, public_cert) do
+          {{certs, key}, validity} -> {:ok, {{certs, key}, validity}}
+          {:error, reason} -> {:error, reason}
+        end
 
       {:error, reason} ->
         Storage.insert(
@@ -129,9 +132,21 @@ defmodule CertMagex.Worker do
 
   def lookup_domain(domain) do
     case Storage.lookup({:cache, domain}) || Storage.lookup(domain) do
-      {{cert, key}, validity} -> {{cert, key}, validity}
-      {:ok, {cert_priv_key, public_cert}} -> CertMagex.insert(domain, cert_priv_key, public_cert)
-      nil -> nil
+      {{cert, key}, validity} ->
+        {{cert, key}, validity}
+
+      {:ok, {cert_priv_key, public_cert}} ->
+        case CertMagex.insert(domain, cert_priv_key, public_cert) do
+          {{cert, key}, validity} ->
+            {{cert, key}, validity}
+
+          {:error, :expired} ->
+            Storage.delete(domain)
+            nil
+        end
+
+      nil ->
+        nil
     end
   end
 
